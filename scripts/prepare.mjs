@@ -13,6 +13,152 @@ export function feedName(row) {
   return createHash('sha256').update(`${row.catalogType}:${row.url}`).digest('hex').slice(0, 24) + '.json';
 }
 
+// One small file per row, like Debrid Stream's rows: the day's first titles,
+// already in order, with everything a card and its text need, so the TV
+// makes one request per row instead of reading the whole source list. Ratings
+// and awards come from each viewer's own MDBList key on the TV.
+// The full source feed above stays for More Items and older apps.
+// The TV reads the first page (16 titles) from it; later pages come from
+// the full feed, in the same order.
+export const rowSize = 24;
+
+/**
+ * The days a row file covers: yesterday, today and tomorrow (US Eastern).
+ * The app's day starts at 4 AM on the TV's own clock, so a TV in any US or
+ * European time zone finds its day in the file.
+ */
+export function rowDays(now = Date.now()) {
+  const today = catalogDay(now);
+  const shift = (days) => {
+    const date = new Date(`${today}T12:00:00Z`);
+    date.setUTCDate(date.getUTCDate() + days);
+    return date.toISOString().slice(0, 10);
+  };
+  return [shift(-1), today, shift(1)];
+}
+
+export function rowName(row) {
+  const filters = JSON.stringify([row.catalogType, row.url, row.id, row.minYear ?? null,
+    row.minRating ?? null, row.traktSortBy ?? null]);
+  return createHash('sha256').update(`row:${filters}`).digest('hex').slice(0, 24) + '.json';
+}
+
+/** The app's catalog day: it starts at 4 AM, US Eastern time. */
+export function catalogDay(now = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date(now)).map(part => [part.type, part.value]));
+  const day = new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)));
+  if (Number(parts.hour) < 4) day.setUTCDate(day.getUTCDate() - 1);
+  return day.toISOString().slice(0, 10);
+}
+
+// The app's own daily shuffle (row_controller.dart): Dart's List.shuffle
+// with Random(dailyCatalogSeed('<row id>:items', catalogRotationSeedFor(day))),
+// ported exactly from the Dart VM (math_patch.dart, math.cc), so a row file
+// holds the titles the app would pick from the full list, in the same order.
+const M64 = (1n << 64n) - 1n;
+
+export function stableHash(text) {
+  let hash = 0x811c9dc5n;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= BigInt(text.charCodeAt(i));
+    hash = (hash * 0x01000193n) & 0x7fffffffn;
+  }
+  return Number(hash);
+}
+
+function mix64(n) {
+  n = (~n + (n << 21n)) & M64;
+  n ^= n >> 24n;
+  n = (n * 265n) & M64;
+  n ^= n >> 14n;
+  n = (n * 21n) & M64;
+  n ^= n >> 28n;
+  return (n + (n << 31n)) & M64;
+}
+
+export class DartRandom {
+  constructor(seed) {
+    let state = mix64(BigInt.asUintN(64, BigInt(seed)));
+    if (state === 0n) state = 0x5a17n;
+    this.lo = state & 0xffffffffn;
+    this.hi = state >> 32n;
+    for (let i = 0; i < 4; i++) this.next();
+  }
+
+  next() {
+    const state = 0xffffda61n * this.lo + this.hi;
+    this.lo = state & 0xffffffffn;
+    this.hi = (state >> 32n) & 0xffffffffn;
+  }
+
+  nextInt(max) {
+    if ((max & -max) === max) {
+      this.next();
+      return Number(this.lo) & (max - 1);
+    }
+    let bits, result;
+    do {
+      this.next();
+      bits = Number(this.lo);
+      result = bits % max;
+    } while (bits - result + max > 4294967296);
+    return result;
+  }
+}
+
+export function dartShuffle(list, random) {
+  let length = list.length;
+  while (length > 1) {
+    const pos = random.nextInt(length);
+    length -= 1;
+    [list[length], list[pos]] = [list[pos], list[length]];
+  }
+  return list;
+}
+
+export const rowSeed = (row, day) => stableHash(`${row.id}:items:${stableHash(day)}`);
+
+// _traktItemIdentity in row_controller.dart.
+const identity = item => item.tmdbId != null ? `tmdb:${item.type}:${item.tmdbId}`
+  : item.imdbId != null ? `imdb:${item.type}:${item.imdbId}`
+    : `title:${item.type}:${(item.listTitle ?? item.title ?? '').toLowerCase()}:${item.listYear ?? null}`;
+
+/**
+ * The row's titles for [day], following the app's own rules for prepared
+ * rows (row_controller.dart): newest first for the top shows row, duplicates
+ * removed, a daily shuffle for random rows, the row's year and rating
+ * filters, available titles with a poster only. Kids limits stay on the TV.
+ */
+export function rowItems(row, feed, day) {
+  let entries = feed.items.map((item, index) => ({ item, index }));
+  if (row.id === 'trakt-top-tvshows') {
+    entries.sort((a, b) => (Date.parse(b.item.listedAt ?? '') || 0) - (Date.parse(a.item.listedAt ?? '') || 0) ||
+      a.index - b.index);
+  }
+  const seen = new Set();
+  entries = entries.filter(({ item }) => !seen.has(identity(item)) && seen.add(identity(item)));
+  if (row.traktSortBy === 'random') dartShuffle(entries, new DartRandom(rowSeed(row, day)));
+  const result = [];
+  for (const { item } of entries) {
+    if (result.length >= rowSize) break;
+    if (item.type !== 'movie' && item.type !== 'show') continue;
+    if (row.minYear != null && item.listYear != null && item.listYear < row.minYear) continue;
+    if (row.minRating != null && item.listRating != null && item.listRating < row.minRating / 10) continue;
+    if (item.unavailable === true || item.adult !== false || item.tmdbId == null || !item.posterUrl?.trim()) continue;
+    if (row.minYear != null && item.year != null && item.year < row.minYear) continue;
+    result.push({
+      type: item.type, tmdbId: item.tmdbId, imdbId: item.imdbId ?? null, title: item.title,
+      year: item.year ?? null, overview: item.overview ?? null, posterUrl: item.posterUrl,
+      backdropUrl: item.backdropUrl ?? null, clearLogoUrl: item.clearLogoUrl ?? null,
+      genres: item.genres ?? [], runtime: item.runtime ?? null, seasons: item.seasons ?? null,
+      mpaa: item.mpaa ?? null, listCertification: item.listCertification ?? null,
+    });
+  }
+  return result;
+}
+
 export async function catalogs(root) {
   const files = ['home.json', 'movie.json', 'tv.json', 'home-kids.json'];
   for (const file of ['kids/home-kids.json', 'kids/movie-kids.json', 'kids/tv-kids.json']) {
@@ -179,9 +325,11 @@ export class Http {
     if (data.id !== record.tmdbId || typeof data.adult !== 'boolean') throw new Error('Invalid TMDB details');
     return metadata(data, record.type);
   }
+
 }
 
 export async function prepare({ root, cachePath, base, activate = false, maxDetails = Infinity, onlyFiles,
+  now = Date.now,
   http = new Http({ tmdb: process.env.TMDB_API_KEY, trakt: process.env.TRAKT_CLIENT_ID }) }) {
   const configs = await catalogs(root);
   const cache = await readJson(cachePath, {});
@@ -200,15 +348,22 @@ export async function prepare({ root, cachePath, base, activate = false, maxDeta
     }
   }
   const sources = new Map();
+  const rowsBySource = new Map();
   for (const config of configs) {
     if (onlyFiles && !onlyFiles.includes(config.file)) continue;
     for (const row of config.rows) {
-      if (['traktMovie', 'traktTv', 'traktMixed'].includes(row.catalogType) && row.url) sources.set(feedName(row), row);
+      if (!['traktMovie', 'traktTv', 'traktMixed'].includes(row.catalogType) || !row.url) continue;
+      sources.set(feedName(row), row);
+      const rows = rowsBySource.get(feedName(row)) ?? new Map();
+      rows.set(rowName(row), row);
+      rowsBySource.set(feedName(row), rows);
     }
   }
   const status = { generatedAt: new Date().toISOString(), sources: sources.size,
-    ready: 0, deferred: 0, failed: [], detailRequests: 0 };
+    ready: 0, deferred: 0, failed: [], detailRequests: 0, rows: 0 };
   const ready = new Set();
+  const readyRows = new Set();
+  const days = rowDays(now());
   try {
     for (const [name, row] of sources) {
       try {
@@ -243,6 +398,13 @@ export async function prepare({ root, cachePath, base, activate = false, maxDeta
         await writeJson(join(root, 'prepared', 'lists', name), feed);
         ready.add(name);
         status.ready++;
+        for (const [file, sectionRow] of rowsBySource.get(name) ?? []) {
+          await writeJson(join(root, 'prepared', 'rows', file), { version: 2, rowId: sectionRow.id,
+            source: sectionRow.url, language: 'en', generatedAt: new Date(now()).toISOString(),
+            days: Object.fromEntries(days.map(day => [day, rowItems(sectionRow, feed, day)])) });
+          readyRows.add(file);
+          status.rows++;
+        }
       } catch (error) {
         status.failed.push({ source: row.url, error: error.message });
         console.log(`Source ${row.id}: ${error.message}`);
@@ -257,17 +419,24 @@ export async function prepare({ root, cachePath, base, activate = false, maxDeta
         let changed = false;
         for (const row of config.rows) {
           const name = feedName(row);
-          if (!ready.has(name)) continue;
-          const url = `${base.replace(/\/$/, '')}/prepared/lists/${name}`;
-          if (row.preparedUrl !== url) { row.preparedUrl = url; changed = true; }
+          if (ready.has(name)) {
+            const url = `${base.replace(/\/$/, '')}/prepared/lists/${name}`;
+            if (row.preparedUrl !== url) { row.preparedUrl = url; changed = true; }
+          }
+          if (readyRows.has(rowName(row))) {
+            const url = `${base.replace(/\/$/, '')}/prepared/rows/${rowName(row)}`;
+            if (row.rowUrl !== url) { row.rowUrl = url; changed = true; }
+          }
         }
         if (changed) await writeJson(join(root, config.file), config.rows, true);
       }
-      const active = new Set(configs.flatMap(config => config.rows)
-        .filter(row => row.preparedUrl).map(row => new URL(row.preparedUrl).pathname.split('/').pop()));
-      const folder = join(root, 'prepared', 'lists');
-      for (const name of await readdir(folder).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error))) {
-        if (/^[0-9a-f]{24}\.json$/.test(name) && !active.has(name)) await unlink(join(folder, name));
+      const rows = configs.flatMap(config => config.rows);
+      for (const [field, kind] of [['preparedUrl', 'lists'], ['rowUrl', 'rows']]) {
+        const active = new Set(rows.filter(row => row[field]).map(row => new URL(row[field]).pathname.split('/').pop()));
+        const folder = join(root, 'prepared', kind);
+        for (const name of await readdir(folder).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error))) {
+          if (/^[0-9a-f]{24}\.json$/.test(name) && !active.has(name)) await unlink(join(folder, name));
+        }
       }
     }
     await writeJson(join(root, 'prepared', 'status.json'), status, true);

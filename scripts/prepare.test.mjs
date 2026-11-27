@@ -3,7 +3,8 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { assemble, feedName, Http, listRecord, metadata, prepare } from './prepare.mjs';
+import { assemble, catalogDay, DartRandom, dartShuffle, feedName, Http, listRecord, metadata,
+  prepare, rowDays, rowItems, rowName, rowSeed, rowSize, stableHash } from './prepare.mjs';
 
 const row = { id: 'existing', title: 'Unchanged', url: 'owner/lists/original',
   catalogType: 'traktMovie', traktSortBy: 'random', minYear: 1980, minRating: 57 };
@@ -111,6 +112,7 @@ test('kids preparation preserves approved content and leaves legacy catalogs int
   const actual = JSON.parse(await readFile(join(root, 'kids', 'home-kids.json'), 'utf8'));
   assert.ok(actual[0].preparedUrl.endsWith(feedName(kids)));
   delete actual[0].preparedUrl;
+  delete actual[0].rowUrl;
   assert.deepEqual(actual, [kids]);
   const feed = JSON.parse(await readFile(join(root, 'prepared', 'lists', feedName(kids)), 'utf8'));
   assert.deepEqual(feed.items.map(item => item.type), ['movie', 'show']);
@@ -138,6 +140,8 @@ test('publishing adds only preparedUrl; incomplete refresh retains last complete
     const actual = JSON.parse(await readFile(join(root, file), 'utf8'));
     assert.equal(actual[0].preparedUrl, `https://example.com/prepared/lists/${feedName(row)}`);
     delete actual[0].preparedUrl;
+    assert.equal(actual[0].rowUrl, `https://example.com/prepared/rows/${rowName(row)}`);
+    delete actual[0].rowUrl;
     assert.deepEqual(actual, original);
   }
   const path = join(root, 'prepared', 'lists', feedName(row));
@@ -151,4 +155,73 @@ test('publishing adds only preparedUrl; incomplete refresh retains last complete
   assert.equal(deferred.deferred, 1);
   assert.equal(await readFile(path, 'utf8'), before);
   assert.equal(requests, 1);
+});
+
+const feedItem = (tmdbId, extra = {}) => ({ ...record, ...details, tmdbId, imdbId: `tt${tmdbId}`,
+  listYear: 2024, year: 2024, ...extra });
+
+test('row files keep the app rules: filters, duplicates, poster, size and a stable daily order', () => {
+  const items = [
+    feedItem(1), feedItem(1), feedItem(2, { listYear: 1970 }), feedItem(3, { listRating: 5 }),
+    feedItem(4, { posterUrl: null }), feedItem(5, { adult: true }), feedItem(6, { unavailable: true }),
+    ...Array.from({ length: 80 }, (_, i) => feedItem(100 + i)),
+  ];
+  const feed = { items };
+  const today = rowItems(row, feed, '2026-11-27');
+  assert.equal(today.length, rowSize);
+  const ids = today.map(item => item.tmdbId);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const removed of [2, 3, 4, 5, 6]) assert.ok(!ids.includes(removed));
+  assert.deepEqual(rowItems(row, feed, '2026-11-27').map(item => item.tmdbId), ids);
+  assert.notDeepEqual(rowItems(row, feed, '2026-11-28').map(item => item.tmdbId), ids);
+  const ordered = rowItems({ ...row, traktSortBy: undefined }, feed, '2026-11-27').map(item => item.tmdbId);
+  assert.deepEqual(ordered.slice(0, 3), [1, 100, 101]);
+  // The order real Dart gives the app for this row and day (List.shuffle
+  // with the app's seed; made with `dart run`, Dart 3.14).
+  assert.deepEqual(ids, [172, 133, 168, 103, 124, 156, 150, 118, 151, 163, 132, 136, 155, 135, 167,
+    121, 137, 114, 141, 116, 170, 122, 108, 120]);
+});
+
+test('the shuffle matches Dart Random exactly', () => {
+  assert.equal(stableHash('2026-11-27'), 2132340952);
+  assert.equal(rowSeed({ id: 'trakt-popular-movies' }, '2026-11-27'), 634698192);
+  const shuffled = seed => dartShuffle(Array.from({ length: 50 }, (_, i) => i), new DartRandom(seed));
+  // Reference orders from real Dart: List.generate(50, (i) => i)..shuffle(Random(seed)).
+  assert.deepEqual(shuffled(42).slice(0, 10), [40, 32, 8, 28, 11, 18, 23, 2, 34, 45]);
+  assert.deepEqual(shuffled(-1n).slice(0, 10), [14, 24, 8, 5, 12, 16, 1, 4, 7, 34]);
+});
+
+test('row identity changes with its filters, and the catalog day starts at 4 AM Eastern', () => {
+  assert.notEqual(rowName(row), rowName({ ...row, minYear: 1990 }));
+  assert.equal(rowName(row), rowName({ ...row, title: 'Renamed' }));
+  assert.equal(catalogDay(Date.parse('2026-11-27T08:59:00Z')), '2026-11-26');
+  assert.equal(catalogDay(Date.parse('2026-11-27T09:01:00Z')), '2026-11-27');
+  assert.deepEqual(rowDays(Date.parse('2026-12-31T15:00:00Z')), ['2026-12-30', '2026-12-31', '2027-01-01']);
+  assert.deepEqual(rowDays(Date.parse('2026-03-01T15:00:00Z')), ['2026-02-28', '2026-03-01', '2026-03-02']);
+});
+
+test('publishing writes one row file and links it, with no MDBList requests', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'upnext-rows-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'genres'));
+  for (const file of ['home.json', 'movie.json', 'tv.json', 'home-kids.json']) {
+    await writeFile(join(root, file), JSON.stringify([row]));
+  }
+  const requested = [];
+  const http = { list: async () => Array.from({ length: 25 }, (_, i) => ({ ...record, tmdbId: i + 1 })),
+    details: async item => { requested.push(item.tmdbId); return details; } };
+  const status = await prepare({ root, cachePath: join(root, '.cache', 'metadata.json'),
+    base: 'https://example.com', activate: true, http, now: () => Date.parse('2026-11-27T15:00:00Z') });
+  assert.equal(status.rows, 1);
+  const file = JSON.parse(await readFile(join(root, 'prepared', 'rows', rowName(row)), 'utf8'));
+  assert.equal(file.version, 2);
+  assert.deepEqual(Object.keys(file.days), ['2026-11-26', '2026-11-27', '2026-11-28']);
+  for (const [day, items] of Object.entries(file.days)) {
+    assert.equal(items.length, rowSize);
+    assert.ok(items.every(item => item.posterUrl && item.genres.length && !('ratings' in item)));
+    assert.deepEqual(items, rowItems(row, JSON.parse(await readFile(
+      join(root, 'prepared', 'lists', feedName(row)), 'utf8')), day));
+  }
+  const linked = JSON.parse(await readFile(join(root, 'home.json'), 'utf8'));
+  assert.equal(linked[0].rowUrl, `https://example.com/prepared/rows/${rowName(row)}`);
 });
