@@ -225,3 +225,42 @@ test('publishing writes one row file and links it, with no MDBList requests', as
   const linked = JSON.parse(await readFile(join(root, 'home.json'), 'utf8'));
   assert.equal(linked[0].rowUrl, `https://example.com/prepared/rows/${rowName(row)}`);
 });
+
+test('the Trakt score is kept to one decimal, the only precision the rating filter needs', () => {
+  const raw = rating => ({ type: 'movie', listed_at: '2024-01-01',
+    movie: { title: 'A', year: 2024, rating, ids: { tmdb: 1, imdb: 'tt1' } } });
+  assert.equal(listRecord(raw(7.154598236083984)).listRating, 7.2);
+  assert.equal(listRecord(raw(7.154519081115723)).listRating, 7.2);
+  assert.equal(listRecord(raw(5.65)).listRating, 5.7);
+  assert.equal(listRecord(raw(undefined)).listRating, null);
+});
+
+test('a list or row whose content did not change is not written again', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'upnext-unchanged-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'genres'));
+  for (const file of ['home.json', 'movie.json', 'tv.json', 'home-kids.json']) {
+    await writeFile(join(root, file), JSON.stringify([row]));
+  }
+  let clock = Date.parse('2026-12-06T13:00:00Z');
+  let records = Array.from({ length: 30 }, (_, i) => ({ ...record, tmdbId: i + 1 }));
+  const http = { list: async () => records, details: async () => details };
+  const options = { root, cachePath: join(root, '.cache', 'metadata.json'),
+    base: 'https://example.com', activate: true, http, now: () => clock };
+  const listPath = join(root, 'prepared', 'lists', feedName(row));
+  const rowPath = join(root, 'prepared', 'rows', rowName(row));
+  assert.equal((await prepare(options)).listsWritten, 1);
+  const list = await readFile(listPath, 'utf8');
+  const rowFile = await readFile(rowPath, 'utf8');
+
+  // Four hours later, the same day: nothing but the times would differ.
+  clock += 4 * 3600000;
+  assert.equal((await prepare(options)).listsWritten, 0);
+  assert.equal(await readFile(listPath, 'utf8'), list);
+  assert.equal(await readFile(rowPath, 'utf8'), rowFile);
+
+  // A real change to the list is still published.
+  records = [...records, { ...record, tmdbId: 99 }];
+  assert.equal((await prepare(options)).listsWritten, 1);
+  assert.notEqual(await readFile(listPath, 'utf8'), list);
+});

@@ -176,6 +176,8 @@ export async function catalogs(root) {
   return result;
 }
 
+export const roundRating = rating => typeof rating === 'number' ? Math.round(rating * 10) / 10 : null;
+
 export function listRecord(raw) {
   const type = raw.type;
   if (type !== 'movie' && type !== 'show') return null;
@@ -183,7 +185,10 @@ export function listRecord(raw) {
   return {
     type, tmdbId: inner.ids?.tmdb ?? null, imdbId: inner.ids?.imdb ?? null,
     listTitle: inner.title ?? '', listYear: inner.year ?? null,
-    listRating: inner.rating ?? null, listCertification: inner.certification ?? null,
+    // Rounded: only the rows' minimum-rating filter reads it, and the Trakt
+    // average drifts in the last digits with every vote, which would rewrite
+    // the list file on every run.
+    listRating: roundRating(inner.rating), listCertification: inner.certification ?? null,
     listedAt: raw.listed_at ?? null,
   };
 }
@@ -228,6 +233,28 @@ async function writeJson(path, data, pretty = false) {
   await writeFile(path + '.tmp', bytes);
   await rename(path + '.tmp', path);
   return Buffer.byteLength(bytes);
+}
+
+// A published file without its time stamps: the file's own generatedAt and
+// each title's metadataUpdatedAt. The app reads neither.
+export function withoutTimes(data) {
+  const { generatedAt, ...rest } = data ?? {};
+  if (Array.isArray(rest.items)) {
+    rest.items = rest.items.map(({ metadataUpdatedAt, ...item }) => item);
+  }
+  return JSON.stringify(rest);
+}
+
+/**
+ * Writes a published file only when something other than its time stamps
+ * changed, so an unchanged list adds nothing to the catalog repository's
+ * history. Returns true when it wrote the file.
+ */
+export async function writeIfChanged(path, data) {
+  const old = await readJson(path, null).catch(() => null);
+  if (old !== null && withoutTimes(old) === withoutTimes(data)) return false;
+  await writeJson(path, data);
+  return true;
 }
 
 async function readJson(path, fallback) {
@@ -360,7 +387,7 @@ export async function prepare({ root, cachePath, base, activate = false, maxDeta
     }
   }
   const status = { generatedAt: new Date().toISOString(), sources: sources.size,
-    ready: 0, deferred: 0, failed: [], detailRequests: 0, rows: 0 };
+    ready: 0, deferred: 0, failed: [], detailRequests: 0, rows: 0, listsWritten: 0 };
   const ready = new Set();
   const readyRows = new Set();
   const days = rowDays(now());
@@ -395,11 +422,11 @@ export async function prepare({ root, cachePath, base, activate = false, maxDeta
         const feed = assemble(row.url, records, cache);
         const bytes = Buffer.byteLength(JSON.stringify(feed)) + 1;
         if (bytes > 8 * 1024 * 1024 || feed.items.length > 20000) throw new Error('Feed exceeds client safety limit');
-        await writeJson(join(root, 'prepared', 'lists', name), feed);
+        if (await writeIfChanged(join(root, 'prepared', 'lists', name), feed)) status.listsWritten++;
         ready.add(name);
         status.ready++;
         for (const [file, sectionRow] of rowsBySource.get(name) ?? []) {
-          await writeJson(join(root, 'prepared', 'rows', file), { version: 2, rowId: sectionRow.id,
+          await writeIfChanged(join(root, 'prepared', 'rows', file), { version: 2, rowId: sectionRow.id,
             source: sectionRow.url, language: 'en', generatedAt: new Date(now()).toISOString(),
             days: Object.fromEntries(days.map(day => [day, rowItems(sectionRow, feed, day)])) });
           readyRows.add(file);
